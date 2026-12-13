@@ -46,9 +46,11 @@ export default async function WatchPage({
   // was removed completely at the user's order the same day, so the
   // own player is its only player.
   const hasOwnPlayer =
-    (v.source === "fresh" || v.source === "gg") && Boolean(v.streams?.length);
+    (v.source === "fresh" || v.source === "gg" || v.source === "watchporn") &&
+    Boolean(v.streams?.length);
   const useOwnPlayer =
-    hasOwnPlayer && (v.source === "gg" || searchParams.player !== "2");
+    hasOwnPlayer &&
+    (v.source === "gg" || v.source === "watchporn" || searchParams.player !== "2");
   const playerSrc = v.embedUrl;
   // Embeds load direct, sandboxed against popups. upload18 (XVIDAPI)
   // must NOT be sandboxed: its player detects the sandbox and refuses

@@ -4,14 +4,15 @@ A Next.js aggregator in the style of FreePorn.GG / FreshPorno. It hosts
 **nothing**: catalogues and metadata are scraped live from the source
 sites (with a short in-memory cache), thumbnails load from the sources'
 own CDNs, and videos play through the sources' official embeds or —
-for SOURCE 01 (FreshPorno) and SOURCE 04 (xHamster) — FreepClone's own
+for SOURCE 01 (FreshPorno), SOURCE 04 (xHamster) and SOURCE 05
+(WatchPorn.to) — FreepClone's own
 built-in players (see Playback). No database, no API keys.
 
 ## Sources
 
 > **⚠️ Source display names — read this first (renamed 2026-12-09).**
 > On the website itself, visitors only ever see the sources as
-> **SOURCE 01, SOURCE 02, SOURCE 03 and SOURCE 04** — in the header
+> **SOURCE 01, SOURCE 02, SOURCE 03, SOURCE 04 and SOURCE 05** — in the header
 > nav, page titles, section headings, the badge on every video card,
 > search tabs, and the watch-page source chip. The real site names
 > below are **maintainer-only** information, kept in this README (and
@@ -24,9 +25,10 @@ built-in players (see Playback). No database, no API keys.
 > | **SOURCE 02** | FreePorn.GG | `gg`       |
 > | **SOURCE 03** | XVIDAPI     | `xvid`     |
 > | **SOURCE 04** | xHamster    | `xhamster` |
+> | **SOURCE 05** | WatchPorn.to | `watchporn` |
 >
 > Only the display names changed. Internal keys, routes (`/gg`,
-> `/fresh`, `/xvid`, `/xhamster`) and the real source URLs are
+> `/fresh`, `/xvid`, `/xhamster`, `/watchporn`) and the real source URLs are
 > unchanged — the scrapers depend on them.
 
 | Key       | Display name | Real site   | URL |
@@ -35,6 +37,7 @@ built-in players (see Playback). No database, no API keys.
 | `gg`      | SOURCE 02    | FreePorn.GG | https://www.freeporn.gg — one source covers the same catalogue and video IDs on all three mirrors: https://www.freepornvideos.xxx and https://fullporn.to |
 | `xvid`    | SOURCE 03    | XVIDAPI     | https://xvidapi.com — ~6.6M videos via its open data API; 64 categories, 14 languages |
 | `xhamster`| SOURCE 04    | xHamster    | https://xhamster.com — listings, search and 387 categories scraped from its server-rendered pages |
+| `watchporn`| SOURCE 05   | WatchPorn.to | https://watchporn.to — ~153k videos; listings, search and categories scraped from its server-rendered KVS pages |
 
 ## Playback
 
@@ -60,6 +63,11 @@ built-in players (see Playback). No database, no API keys.
   never actually play, so the watch page plays the direct HLS stream
   printed on the video page instead, with quality pills (144p–1080p,
   default 480p).
+- **SOURCE 05 (WatchPorn.to)** — one player: *Player 1 · Own Player*
+  (built 2026-12-13) — ad-free, no logo, in-player quality selector
+  (720p / 1080p where available), streamed through `/api/wp-stream`.
+  Their embed's pre-roll and pause ads are bypassed entirely; there
+  is no Player 2 embed on Source 05.
 
 ## Ad blocking
 
@@ -75,6 +83,7 @@ Player 1 and was removed with it on 2026-12-10.
 | Player 2 · SOURCE 01 (FreshPorno embed) | Popups only — loads direct, sandboxed; its start and pause ads remain |
 | SOURCE 03 — XVIDAPI (upload18) | None — the player detects sandboxing and refuses to play, so it loads direct with no sandbox |
 | SOURCE 04 (xHamster) | Not needed — own player, no ads |
+| Player 1 · Own Player (SOURCE 05) | **Full** — own player, no ads at all; file streamed via `/api/wp-stream` |
 
 ### On/off switch
 

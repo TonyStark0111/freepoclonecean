@@ -28,6 +28,7 @@ export interface SourceDef {
 //   gg       = SOURCE 02 (real site: FreePorn.GG)
 //   xvid     = SOURCE 03 (real site: XVIDAPI)
 //   xhamster = SOURCE 04 (real site: xHamster)
+//   watchporn = SOURCE 05 (real site: WatchPorn.to)
 // Only the display `name` changed; internal ids and base URLs are the
 // real sites and must stay as they are.
 export const SOURCES: Record<SourceId, SourceDef> = {
@@ -35,8 +36,9 @@ export const SOURCES: Record<SourceId, SourceDef> = {
   fresh: { id: "fresh", name: "SOURCE 01", base: "https://freshporno.org" },
   xvid: { id: "xvid", name: "SOURCE 03", base: "https://xvidapi.com" },
   xhamster: { id: "xhamster", name: "SOURCE 04", base: "https://xhamster.com" },
+  watchporn: { id: "watchporn", name: "SOURCE 05", base: "https://watchporn.to" },
 };
-export const SOURCE_LIST: SourceDef[] = [SOURCES.fresh, SOURCES.gg, SOURCES.xvid, SOURCES.xhamster];
+export const SOURCE_LIST: SourceDef[] = [SOURCES.fresh, SOURCES.gg, SOURCES.xvid, SOURCES.xhamster, SOURCES.watchporn];
 
 export type SortId = "latest" | "popular" | "top";
 export const SORTS: { id: SortId; label: string }[] = [
@@ -65,7 +67,7 @@ export function isXhCatSort(v: string | undefined): v is XhCatSort {
   return v === "trending" || v === "latest" || v === "popular" || v === "top";
 }
 export function isSourceId(v: string): v is SourceId {
-  return v === "gg" || v === "fresh" || v === "xvid" || v === "xhamster";
+  return v === "gg" || v === "fresh" || v === "xvid" || v === "xhamster" || v === "watchporn";
 }
 
 const UA =
@@ -123,6 +125,10 @@ function listUrl(source: SourceId, sort: SortId, page: number): string {
     // xHamster paginates by path segment (/newest/2), not ?page=.
     const seg = sort === "popular" ? "most-viewed" : sort === "top" ? "best" : "newest";
     return page <= 1 ? `${base}/${seg}` : `${base}/${seg}/${page}`;
+  }
+  if (source === "watchporn") {
+    const seg = sort === "popular" ? "most-popular" : sort === "top" ? "top-rated" : "latest-updates";
+    return page <= 1 ? `${base}/${seg}/` : `${base}/${seg}/${page}/`;
   }
   if (source === "gg") {
     const seg = sort === "popular" ? "most-popular" : sort === "top" ? "top-rated" : "latest-updates";
@@ -320,10 +326,38 @@ function parseXhCards(html: string): AggVideo[] {
   return out;
 }
 
+
+// WatchPorn.to (SOURCE 05, added 2026-12-13): KVS site, ~153k videos.
+// Cards are .wp-card blocks linking /video/<id>/<slug>/ with a
+// deterministic screenshot thumb. Our watch slug packs id + slug
+// ("98929-katrina-...") because their video URL needs both.
+function parseWatchpornCards(html: string): AggVideo[] {
+  const out: AggVideo[] = [];
+  const seen = new Set<string>();
+  for (const chunk of html.split("thumb item wp-card").slice(1)) {
+    const block = chunk.slice(0, 4000);
+    const link = block.match(/href="https:\/\/watchporn\.to\/video\/(\d+)\/([a-z0-9-]+)\/"/);
+    if (!link) continue;
+    const slug = `${link[1]}-${link[2]}`;
+    if (seen.has(slug)) continue;
+    const thumb = first(block, /(?:data-original|data-webp|data-src|src)="(https:\/\/watchporn\.to\/contents\/videos_screenshots\/[^"]+)"/);
+    if (!thumb) continue;
+    const titleAttr = first(block, /title="([^"]{3,})"/);
+    const title = cleanText(titleAttr || link[2].replace(/-/g, " "));
+    const duration = first(block, /wp-dur[^>]*>\s*([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)/);
+    const views = first(block, /([\d,]+)\s*views/);
+    seen.add(slug);
+    out.push({ source: "watchporn", id: link[1], slug, title, thumb, duration, views });
+    if (out.length >= 48) break;
+  }
+  return out;
+}
+
 export function parseCards(html: string, source: SourceId): AggVideo[] {
   if (source === "gg") return parseGgCards(html);
   if (source === "xvid") return parseXvidCards(html);
   if (source === "xhamster") return parseXhCards(html);
+  if (source === "watchporn") return parseWatchpornCards(html);
   return parseFreshCards(html);
 }
 
@@ -585,6 +619,23 @@ export async function getCategories(source: SourceId): Promise<Category[]> {
       return [];
     }
   }
+  if (source === "watchporn") {
+    try {
+      const html = await fetchText(`${base}/categories/`, 60 * 60_000);
+      const out: Category[] = [];
+      const seen = new Set<string>();
+      const re = /<a[^>]+href="https:\/\/watchporn\.to\/categories\/([a-z0-9-]+)\/" title="([^"]+)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(html)) !== null) {
+        if (seen.has(m[1])) continue;
+        seen.add(m[1]);
+        out.push({ slug: m[1], name: cleanText(m[2]) });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
   try {
     const html = await fetchText(`${base}/categories/`, 60 * 60_000);
     const out: Category[] = [];
@@ -834,9 +885,67 @@ function pageQualities(html: string, embedId: string): string[] {
     .map((h) => `${h}p`);
 }
 
+
+// SOURCE 05 detail: slug packs "<id>-<their-slug>". Playback is the
+// own player via /api/wp-stream (pairing test passed live on
+// Cloudflare Pages 2026-12-13: embed/page + get_file in one
+// invocation answers 206; their embed's pre-roll/pause ads are
+// bypassed entirely). Qualities come from the page's own files
+// (720p default file, 1080p alt file on the watch page).
+async function getWatchpornVideo(slug: string): Promise<AggDetail | null> {
+  const m = slug.match(/^(\d+)-([a-z0-9-]+)$/);
+  if (!m) return null;
+  const [, id, theirSlug] = m;
+  const { base } = SOURCES.watchporn;
+  const sourceUrl = `${base}/video/${id}/${theirSlug}/`;
+  let html: string;
+  try {
+    html = await fetchText(sourceUrl, 30 * 60_000);
+  } catch {
+    return null;
+  }
+  const title = cleanText(
+    first(html, /<h1[^>]*>([\s\S]*?)<\/h1>/) ||
+      first(html, /<meta property="og:title" content="([^"]+)"/) ||
+      theirSlug.replace(/-/g, " "),
+  );
+  const thumb = first(html, /<meta property="og:image" content="([^"]+)"/) || "";
+  const description = decodeEntities(
+    first(html, /<meta name="description" content="([^"]*)"/) || "",
+  ).trim();
+  let duration: string | undefined;
+  const isoM = html.match(/"duration":\s*"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"/);
+  if (isoM) {
+    const [h, mi, sec] = [Number(isoM[1] || 0), Number(isoM[2] || 0), Number(isoM[3] || 0)];
+    duration = h > 0 ? `${h}:${String(mi).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${mi}:${String(sec).padStart(2, "0")}`;
+  }
+  const related = parseWatchpornCards(html).filter((v) => v.slug !== slug).slice(0, 24);
+  return {
+    source: "watchporn",
+    id,
+    slug,
+    title,
+    thumb,
+    duration,
+    description: description || undefined,
+    categories: parseNamedLinks(html, "categories"),
+    tags: parseNamedLinks(html, "tags"),
+    sites: [],
+    models: parseNamedLinks(html, "models"),
+    embedUrl: `${base}/embed/${id}`,
+    streams: pageQualities(html, id).map((label) => ({
+      label,
+      url: `/api/wp-stream?id=${id}&slug=${theirSlug}&q=${parseInt(label)}`,
+    })),
+    sourceUrl,
+    related,
+  };
+}
+
 export async function getVideo(source: SourceId, slug: string): Promise<AggDetail | null> {
   if (source === "xvid") return getXvidVideo(slug);
   if (source === "xhamster") return getXhVideo(slug);
+  if (source === "watchporn") return getWatchpornVideo(slug);
   const { base } = SOURCES[source];
   const sourceUrl = `${base}/videos/${slug}/`;
   let html: string;
@@ -975,12 +1084,12 @@ async function freshChannels(): Promise<Channel[]> {
 }
 
 export function getChannels(source: SourceId): Promise<Channel[]> {
-  if (source === "xvid" || source === "xhamster") return Promise.resolve([]);
+  if (source === "xvid" || source === "xhamster" || source === "watchporn") return Promise.resolve([]);
   return source === "gg" ? ggChannels() : freshChannels();
 }
 
 export async function getNetworks(source: SourceId): Promise<NamedLink[]> {
-  if (source === "xvid" || source === "xhamster") return [];
+  if (source === "xvid" || source === "xhamster" || source === "watchporn") return [];
   if (source === "fresh") {
     const channels = await freshChannels();
     return channels

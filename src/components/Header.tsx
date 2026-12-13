@@ -10,6 +10,7 @@ const NAV: { label: string; href: string; icon?: "home" | "star" }[] = [
   { label: "SOURCE 02", href: "/gg" },
   { label: "SOURCE 03", href: "/xvid" },
   { label: "SOURCE 04", href: "/xhamster" },
+  { label: "SOURCE 05", href: "/watchporn" },
   { label: "CATEGORIES", href: "/categories" },
 ];
 

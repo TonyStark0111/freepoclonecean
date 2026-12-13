@@ -5,7 +5,7 @@ export default function Footer() {
   return (
     <footer className="site-footer">
       <div className="wrap">
-        <p><strong>{SITE_NAME}</strong> — a video aggregator. Nothing is hosted here: every video plays through the official embed of its source site (SOURCE 01, SOURCE 02, SOURCE 03, SOURCE 04), updated live.</p>
+        <p><strong>{SITE_NAME}</strong> — a video aggregator. Nothing is hosted here: every video plays through the official embed of its source site (SOURCE 01, SOURCE 02, SOURCE 03, SOURCE 04, SOURCE 05), updated live.</p>
         <p className="footer-links">
           <Link href="/dmca">DMCA / Content Removal</Link>
         </p>

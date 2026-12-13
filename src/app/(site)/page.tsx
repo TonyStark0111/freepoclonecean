@@ -9,15 +9,16 @@ export const runtime = "edge";
 
 export const metadata: Metadata = {
   title: "Latest Free Porn Videos",
-  description: `Latest free porn videos in HD from SOURCE 01, SOURCE 02, SOURCE 03 and SOURCE 04, aggregated live on ${SITE_NAME}.`,
+  description: `Latest free porn videos in HD from SOURCE 01, SOURCE 02, SOURCE 03, SOURCE 04 and SOURCE 05, aggregated live on ${SITE_NAME}.`,
 };
 
 export default async function HomePage() {
-  const [gg, fresh, xvid, xhamster] = await Promise.all([
+  const [gg, fresh, xvid, xhamster, watchporn] = await Promise.all([
     listVideos("gg", "latest", 1),
     listVideos("fresh", "latest", 1),
     listVideos("xvid", "latest", 1),
     listVideos("xhamster", "latest", 1),
+    listVideos("watchporn", "latest", 1),
   ]);
   return (
     <>
@@ -57,6 +58,15 @@ export default async function HomePage() {
         <VideoGrid videos={xhamster.videos.slice(0, 24)} />
       ) : (
         <p className="empty">{SOURCES.xhamster.name} is unreachable right now.</p>
+      )}
+      <div className="section-head">
+        <h2 className="section-title">New on {SOURCES.watchporn.name}</h2>
+        <Link className="more-link" href="/watchporn">See more »</Link>
+      </div>
+      {watchporn.videos.length ? (
+        <VideoGrid videos={watchporn.videos.slice(0, 24)} />
+      ) : (
+        <p className="empty">{SOURCES.watchporn.name} is unreachable right now.</p>
       )}
     </>
   );

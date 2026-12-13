@@ -5,7 +5,7 @@ import { SITE_NAME, SITE_URL } from "@/lib/types";
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: { default: SITE_NAME, template: `%s | ${SITE_NAME}` },
-  description: "Watch free porn videos in HD. An aggregator for SOURCE 01, SOURCE 02, SOURCE 03 and SOURCE 04 — latest videos, categories and search, updated live.",
+  description: "Watch free porn videos in HD. An aggregator for SOURCE 01, SOURCE 02, SOURCE 03, SOURCE 04 and SOURCE 05 — latest videos, categories and search, updated live.",
   other: {
     rating: "RTA-5042-1996-1400-1577-RTA",
     "rating-content": "adult",
