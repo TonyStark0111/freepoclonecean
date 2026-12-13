@@ -944,7 +944,12 @@ async function getWatchpornVideo(slug: string): Promise<AggDetail | null> {
     description: description || undefined,
     categories: parseNamedLinks(html, "categories"),
     tags: parseNamedLinks(html, "tags"),
-    sites: [],
+    sites: (() => {
+      const st = html.match(
+        /class="wp-studio" href="https:\/\/watchporn\.to\/sites\/([a-z0-9-]+)\/"[\s\S]{0,400}?<b>([^<]+)<\/b>/,
+      );
+      return st ? [{ slug: st[1], name: cleanText(st[2]) }] : [];
+    })(),
     models: parseNamedLinks(html, "models"),
     embedUrl: `${base}/embed/${id}`,
     streams: wpQualities(html, id).map((label) => ({
@@ -1097,8 +1102,40 @@ async function freshChannels(): Promise<Channel[]> {
   }
 }
 
+
+// SOURCE 05 studios as Channels (user order 2026-12-13, like
+// Source 01 channels): WatchPorn's Studios are KVS content sources
+// at /sites/ — 52 index pages, ~1,100 studios, 25/page in featured
+// order. Fetching all 52 would blow the free Workers subrequest
+// limit on a cold isolate, so take the first 8 pages (~200 top
+// studios) in parallel, cached 6h by fetchText.
+async function watchpornStudios(): Promise<Channel[]> {
+  const { base } = SOURCES.watchporn;
+  const pages = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      fetchText(i === 0 ? `${base}/sites/` : `${base}/sites/${i + 1}/`, 6 * 60 * 60_000).catch(() => ""),
+    ),
+  );
+  const out: Channel[] = [];
+  const seen = new Set<string>();
+  for (const html of pages) {
+    const re =
+      /<a class="item thumb" href="https:\/\/watchporn\.to\/sites\/([a-z0-9-]+)\/" title="([^"]+)">([\s\S]{0,600}?)<\/a>/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+      if (seen.has(m[1])) continue;
+      seen.add(m[1]);
+      const count = m[3].match(/([\d,]+) videos/)?.[1];
+      const logo = m[3].match(/src="(https:\/\/watchporn\.to\/contents\/content_sources\/[^"]+)"/)?.[1];
+      out.push({ slug: m[1], name: cleanText(m[2]), count, logo });
+    }
+  }
+  return out;
+}
+
 export function getChannels(source: SourceId): Promise<Channel[]> {
-  if (source === "xvid" || source === "xhamster" || source === "watchporn") return Promise.resolve([]);
+  if (source === "xvid" || source === "xhamster") return Promise.resolve([]);
+  if (source === "watchporn") return watchpornStudios();
   return source === "gg" ? ggChannels() : freshChannels();
 }
 
@@ -1144,6 +1181,11 @@ function sectionUrl(
     const seg = sort === "popular" ? "most-popular/" : sort === "top" ? "top-rated/" : "latest-updates/";
     const root = section === "channel" ? `${base}/sites/${slug}/` : `${base}/networks/${slug}/`;
     return `${root}${seg}${tail}`;
+  }
+  if (source === "watchporn") {
+    // Studios are KVS content sources under /sites/<slug>/; no sort
+    // segments there (they 404 — sorting is AJAX-only), latest only.
+    return `${base}/sites/${slug}/${tail}`;
   }
   // FreshPorno: channels and networks both live under /channels/<slug>/,
   // and its channel pages have no sort variants (they 404) — latest only.

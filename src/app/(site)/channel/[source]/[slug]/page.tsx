@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 export const runtime = "edge";
 
 function isSource(x: string): x is SourceId {
-  return x === "gg" || x === "fresh";
+  return x === "gg" || x === "fresh" || x === "watchporn";
 }
 
 function prettify(slug: string): string {
@@ -44,7 +44,7 @@ export default async function ChannelPage({
   return (
     <>
       <h1 className="page-title">{name}</h1>
-      <p className="page-sub">Channel on {SOURCES[source].name}</p>
+      <p className="page-sub">{source === "watchporn" ? "Studio" : "Channel"} on {SOURCES[source].name}</p>
       {source === "gg" ? (
         <div className="pill-row">
           {SORTS.map((s) => (

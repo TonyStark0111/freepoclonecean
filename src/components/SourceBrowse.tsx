@@ -101,7 +101,18 @@ export default async function SourceBrowse({
   return (
     <>
       <h1 className="page-title">{def.name}</h1>
-      {source === "xvid" ? <XvidSections /> : source === "xhamster" || source === "watchporn" ? <CategorySections source={source} /> : <ProviderSections source={source} />}
+      {source === "xvid" ? (
+        <XvidSections />
+      ) : source === "xhamster" ? (
+        <CategorySections source={source} />
+      ) : source === "watchporn" ? (
+        <>
+          <ProviderSections source={source} />
+          <CategorySections source={source} />
+        </>
+      ) : (
+        <ProviderSections source={source} />
+      )}
       {source !== "xvid" ? (
       <div className="pill-row">
         {SORTS.map((s) => (
