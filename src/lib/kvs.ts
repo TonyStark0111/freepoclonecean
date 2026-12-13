@@ -1192,6 +1192,49 @@ function sectionUrl(
   return `${base}/channels/${slug}/${tail}`;
 }
 
+
+// SOURCE 05 studio (channel) sorts — user order 2026-12-13: Latest,
+// Most Viewed, Longest, Top Rated, same four as their studio pages.
+// Their sort is KVS AJAX (data-parameters sort_by:...); the async
+// block endpoint answers server-side and paginates by path
+// (/sites/<slug>/<page>/?mode=async&function=get_block&...),
+// verified live 2026-12-13 with different orderings per sort.
+export type WpChannelSort = "latest" | "most-viewed" | "longest" | "top-rated";
+export const WP_CHANNEL_SORTS: { id: WpChannelSort; label: string }[] = [
+  { id: "latest", label: "Latest" },
+  { id: "most-viewed", label: "Most Viewed" },
+  { id: "longest", label: "Longest" },
+  { id: "top-rated", label: "Top Rated" },
+];
+export function isWpChannelSort(v: string | undefined): v is WpChannelSort {
+  return v === "latest" || v === "most-viewed" || v === "longest" || v === "top-rated";
+}
+const WP_SORT_BY: Record<Exclude<WpChannelSort, "latest">, string> = {
+  "most-viewed": "video_viewed",
+  longest: "duration",
+  "top-rated": "rating",
+};
+export async function listWatchpornChannel(
+  slug: string,
+  page: number,
+  sort: WpChannelSort,
+): Promise<ListResult> {
+  const p = Math.max(1, page);
+  if (sort === "latest") return listChannel("watchporn", slug, p);
+  const { base } = SOURCES.watchporn;
+  const path = p <= 1 ? `${base}/sites/${slug}/` : `${base}/sites/${slug}/${p}/`;
+  const url =
+    `${path}?mode=async&function=get_block` +
+    `&block_id=list_videos_common_videos_list&sort_by=${WP_SORT_BY[sort]}`;
+  try {
+    const html = await fetchText(url, 5 * 60_000);
+    const videos = parseWatchpornCards(html);
+    return { videos, hasNext: videos.length >= 15 };
+  } catch {
+    return { videos: [], hasNext: false };
+  }
+}
+
 export function listChannel(source: SourceId, slug: string, page: number, sort: SortId = "latest"): Promise<ListResult> {
   const p = Math.max(1, page);
   return fetchList(sectionUrl(source, "channel", slug, p, sort), source, sectionUrl(source, "channel", slug, p + 1, sort));
