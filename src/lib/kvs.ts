@@ -886,6 +886,20 @@ function pageQualities(html: string, embedId: string): string[] {
 }
 
 
+
+// WatchPorn qualities: only _720p/_1080p files count. The bare
+// /<id>.mp4 on their page is a gif poster (live check 2026-12-13:
+// it answers 200 image/gif), so pageQualities' 480p default would
+// offer a phantom quality that fails in the player.
+function wpQualities(html: string, id: string): string[] {
+  const heights = new Set<number>();
+  const re = new RegExp(`/${id}_(\\d+)p\\.mp4`, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) heights.add(Number(m[1]));
+  if (!heights.size) return ["720p"];
+  return Array.from(heights).sort((a, b) => a - b).map((h) => `${h}p`);
+}
+
 // SOURCE 05 detail: slug packs "<id>-<their-slug>". Playback is the
 // own player via /api/wp-stream (pairing test passed live on
 // Cloudflare Pages 2026-12-13: embed/page + get_file in one
@@ -933,7 +947,7 @@ async function getWatchpornVideo(slug: string): Promise<AggDetail | null> {
     sites: [],
     models: parseNamedLinks(html, "models"),
     embedUrl: `${base}/embed/${id}`,
-    streams: pageQualities(html, id).map((label) => ({
+    streams: wpQualities(html, id).map((label) => ({
       label,
       url: `/api/wp-stream?id=${id}&slug=${theirSlug}&q=${parseInt(label)}`,
     })),

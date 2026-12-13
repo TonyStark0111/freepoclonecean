@@ -39,7 +39,7 @@ function parseCandidates(html: string, id: string): Candidate[] {
   // Only this video's own files count — the page also carries
   // get_file links for related videos' previews. Filenames carry a
   // "p" suffix (…_720p.mp4, …_1080p.mp4); accept "m" too.
-  const ownFile = new RegExp(`/${id}(?:_(\\d+)[mp])?\\.mp4/(?:\\?|$)`);
+  const ownFile = new RegExp(`/${id}_(\d+)[mp]\.mp4/(?:\?|$)`);
   const urlRe = /https?:\/\/[^\s"'\\]+get_file\/[^\s"'\\]+?\.mp4\/?(?:\?[^\s"'\\]*)?/g;
   const seen = new Set<string>();
   const out: Candidate[] = [];
@@ -149,7 +149,8 @@ async function handle(req: Request): Promise<Response> {
         continue;
       }
       lastStatus = upstream.status;
-      if (upstream.ok || upstream.status === 206) {
+      const ct = upstream.headers.get("content-type") || "";
+      if ((upstream.ok || upstream.status === 206) && ct.includes("video")) {
         goodCache.set(id, { at: Date.now(), session });
         const out = new Headers();
         out.set("Content-Type", upstream.headers.get("content-type") || "video/mp4");
