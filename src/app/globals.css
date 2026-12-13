@@ -23,7 +23,7 @@ a:hover { text-decoration: underline; }
 .main { padding-top: 18px; padding-bottom: 32px; min-height: 60vh; }
 
 /* header — javenglish.cc black & violet, per screenshot */
-.site-header { background: #0a0a0a; color: #fff; }
+.site-header { background: #0a0a0a; color: #fff; position: relative; z-index: 50; }
 .header-inner { display: flex; align-items: center; gap: 14px; padding-top: 12px; padding-bottom: 12px; flex-wrap: wrap; }
 .logo { display: inline-flex; align-items: center; color: #fff; font-size: 30px; font-weight: 900; letter-spacing: .2px; line-height: 1; }
 .logo:hover { text-decoration: none; }
@@ -55,6 +55,8 @@ a:hover { text-decoration: underline; }
 /* mobile menu panel — full-width rows exactly like the screenshot */
 .mobile-nav {
   display: none; background: var(--panel);
+  position: absolute; top: 100%; left: 0; right: 0; z-index: 60;
+  box-shadow: 0 18px 30px rgba(0,0,0,.55);
   grid-template-rows: 0fr; visibility: hidden;
   transition: grid-template-rows .4s ease-in-out, visibility 0s linear .4s;
 }
