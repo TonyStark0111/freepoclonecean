@@ -79,11 +79,11 @@ export default function Header() {
         </div>
       </nav>
 
-      {/* Mobile: full-width dropdown panel, exactly like the screenshot */}
-      {open ? (
-        <nav className="mobile-nav">
+      {/* Mobile: full-width dropdown, JavEnglish-type slide-down */}
+      <nav className={open ? "mobile-nav open" : "mobile-nav"} aria-hidden={!open}>
+        <div className="mobile-nav-inner">
           {NAV.map((item) => (
-            <Link key={item.label} href={item.href} className={isActive(item) ? "active" : undefined}>
+            <Link key={item.label} href={item.href} tabIndex={open ? undefined : -1} className={isActive(item) ? "active" : undefined}>
               {item.icon === "home" ? (
                 <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" className="nav-icon">
                   <path d="M3 11.5L12 4l9 7.5V21a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z" fill="#fff" />
@@ -97,8 +97,8 @@ export default function Header() {
               {item.label}
             </Link>
           ))}
-        </nav>
-      ) : null}
+        </div>
+      </nav>
     </header>
   );
 }
