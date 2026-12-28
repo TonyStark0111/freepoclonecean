@@ -1,99 +1,81 @@
-# Security Key Setup — FreePornOcean
+# Security Key Setup — FreePornOcean (key-only)
 
 One shared **8-character key** for all users. The check runs on the
 server before every page and every stream API. Without a valid key,
 visitors, scrapers and aggregator tools only see the unlock page.
 
+There is **no second secret variable**. Only one value to set.
+
 ## Golden rules
 
-1. **The key is never in the repo.** Not in code, not in a zip, not in
-   GitHub history. It lives only in Cloudflare/Netlify secret settings.
-2. **Set the secrets BEFORE uploading these files.** If the secrets are
-   missing or wrong, the site stays locked for everyone, including you.
-   That is deliberate: a typo can never leave the site public by mistake.
-3. **Lock both copies.** Cloudflare Pages (`freepornocean.pages.dev`)
-   and the Netlify copy must both get the same secrets and the same
-   files. One open copy = the whole site is open.
-4. Never rename these to `NEXT_PUBLIC_...`. That prefix sends the value
+1. **The key value is never in GitHub.** Not in code, not in
+   `.env.example`, not in a zip — private repo or public, it does not
+   matter. It lives only in Netlify environment variables.
+2. If the key is missing or wrong format, the site stays locked for
+   everyone, including you. That is deliberate: a typo can never
+   leave the site public by mistake.
+3. Never rename it to `NEXT_PUBLIC_...`. That prefix sends the value
    to every visitor's browser.
 
-## Step 1 — Choose your two secret values (keep them private)
+## Step 1 — Choose your key (keep it private)
 
 - `SITE_ACCESS_KEY` — your 8-character key, letters + digits mixed,
-  random. Format: `XXXX-XXXX`, where each X is a random letter or digit
-  (do not literally use X characters). Do not use a word, a year,
-  your name, or a sequence. Hyphen and letter case do not matter when
-  users type it.
-- `SITE_ACCESS_SECRET` — a different, long random secret (32+
-  characters) from a password generator. Users never see or type this.
-  It only signs the unlock cookie.
+  random. Format: `XXXX-XXXX`, where each X is a random letter or
+  digit (do not literally use X characters). Do not use a word, a
+  year, your name, or a sequence. Hyphen and letter case do not
+  matter when users type it.
 - `SITE_ACCESS_SESSION_DAYS` — optional. Days a device stays unlocked
   after entering the key. Default `14`, maximum `90`.
 
-Do not send these values to anyone in chat. Type them directly into
-the dashboards below.
+Do not send the key value in chat. Type it directly into Netlify.
 
-## Step 2 — Cloudflare Pages
-
-1. Cloudflare dashboard → **Workers & Pages** → your FreePornOcean
-   Pages project.
-2. **Settings → Variables and secrets** (wording may vary slightly).
-3. Add for **Production** (and Preview too, if you use preview links):
-   - `SITE_ACCESS_KEY` = your key — save as **Secret/encrypted** if offered
-   - `SITE_ACCESS_SECRET` = your long secret — **Secret/encrypted**
-   - `SITE_ACCESS_SESSION_DAYS` = `14` (optional)
-4. Save.
-
-## Step 3 — Netlify copy
+## Step 2 — Netlify settings
 
 1. Netlify dashboard → your FreePornOcean site.
-2. **Site configuration → Environment variables → Add a variable.**
-3. Add the same three names with the **same values**, for all contexts
-   (production + deploy previews). Mark the first two as secret if the
-   option is shown.
-4. Save.
+2. **Site configuration → Environment variables.**
+3. **Delete `SITE_ACCESS_SECRET`** if it exists there. It is not
+   needed anymore, and leaving it can fail the build secret scan.
+4. Make sure this variable exists for **Production**:
+   - `SITE_ACCESS_KEY` = your 8-character key
+   - `SITE_ACCESS_SESSION_DAYS` = `14` (optional)
+5. Save. Environment variable changes need a new deploy.
 
-## Step 4 — Upload the files and redeploy both copies
+## Step 3 — Deploy
 
-Upload the new/edited files from the delivery zip to the repo, keeping
-folder paths exactly:
+Pushing these files to the connected GitHub repo `main` branch makes
+Netlify deploy automatically. Or use **Deploys → Trigger deploy →
+Deploy site** in Netlify after changing variables.
 
-- `src/middleware.ts` (new)
-- `src/lib/access.ts` (new)
-- `src/app/unlock/page.tsx` (new)
-- `src/app/api/unlock/route.ts` (new)
-- `src/app/api/lock/route.ts` (new)
-- `.env.example` (edited — names only, no real values)
-- `SECURITY-KEY-SETUP.md` (this file, optional in repo)
-
-Then redeploy **both** Cloudflare Pages and Netlify. Environment
-variable changes also need a redeploy to take effect.
-
-## Step 5 — Test on your phone (private/incognito tab)
+## Step 4 — Test on your phone (private/incognito tab)
 
 1. Open the site → you must land on the **Security Key** page.
 2. Type a wrong key → "Wrong security key", still locked.
-3. Type the correct key (lowercase and without hyphen also works) →
-   site opens, then the normal 18+ age gate appears.
+3. Paste the correct key → site opens, then the normal 18+ age gate
+   appears.
 4. Open a watch page link directly in a fresh private tab → locked
    first; after unlocking you return to that same page.
-5. Repeat on the other copy (Netlify if you tested Cloudflare first).
-6. Optional: open `/unlock` while unlocked → **Lock this device**
+5. Optional: open `/unlock` while unlocked → **Lock this device**
    makes that browser ask for the key again.
 
-## Changing the key later (leak or sharing)
+## Sharing with Telegram subscribers
 
-1. Change `SITE_ACCESS_KEY` in **both** dashboards.
-2. Redeploy both copies.
-3. Done: the old key stops working and every existing unlock cookie
-   is invalidated automatically, so all users must enter the new key.
-   No code change or GitHub push is needed.
+Share only the site link and the 8-character key. Subscribers paste
+the key once on the unlock page; their phone stays unlocked for the
+session days you set.
+
+Anyone who knows the shared key can forward it. If it leaks:
+
+1. Change `SITE_ACCESS_KEY` in Netlify.
+2. Redeploy.
+3. Share the new key. The old key and every existing unlock cookie
+   stop working automatically. No code change is needed.
 
 ## Honest limits
 
-- Anyone who knows the shared key can share it. If that becomes a
-  problem, the next step is separate keys per user (revoke one user
-  without changing everyone else's key).
+- Key-only is simpler but weaker than a separate server secret: the
+  cookie signing is derived from the key (PBKDF2, 50,000 iterations,
+  so guessing from a leaked cookie is impractical), but there is no
+  second independent secret.
 - Wrong attempts are slowed and limited per IP, but that counter is
   per server instance, not a global wall. The main protection is the
   key space: 36^8 ≈ 2.8 trillion combinations.

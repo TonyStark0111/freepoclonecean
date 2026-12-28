@@ -99,7 +99,7 @@ export default async function UnlockPage({
     errorMessage = `Too many wrong attempts. Wait about ${wait} minute${wait === 1 ? "" : "s"} and try again.`;
   } else if (searchParams.error === "config" || !configured) {
     errorMessage =
-      "Access is not configured on the server yet. The site owner must set SITE_ACCESS_KEY and SITE_ACCESS_SECRET in the host settings.";
+      "Access is not configured on the server yet. The site owner must set SITE_ACCESS_KEY in the host settings.";
   }
 
   return (

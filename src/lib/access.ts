@@ -1,28 +1,36 @@
-// Server-side security-key gate (Option 1: one shared 8-character key).
+// Server-side security-key gate (one shared 8-character key, key-only).
 //
-// The real key and the cookie-signing secret live ONLY in the host's
-// secret environment variables (Cloudflare Pages / Netlify settings).
-// They are never in this repo, never in frontend code, and must never
-// use a NEXT_PUBLIC_ prefix (that would ship them to every browser).
+// The real key lives ONLY in the host's environment variables
+// (Netlify settings). It is never in this repo, never in frontend
+// code, and must never use a NEXT_PUBLIC_ prefix (that would ship it
+// to every browser). Subscribers receive the key from the owner
+// (for example through Telegram) and paste it on the unlock page.
 //
-//   SITE_ACCESS_KEY     8 characters, letters + digits, e.g. XXXX-XXXX
-//                       (the hyphen is optional; case is ignored)
-//   SITE_ACCESS_SECRET  long random secret, 32+ characters, used only
-//                       to sign the unlock cookie
+//   SITE_ACCESS_KEY           8 characters, letters + digits,
+//                             e.g. XXXX-XXXX (hyphen optional,
+//                             case ignored)
 //   SITE_ACCESS_SESSION_DAYS  optional, default 14, max 90
 //
-// Fail closed: if either secret is missing or malformed, nobody gets
-// in — including the owner — until the host settings are fixed. A
-// typo can therefore never silently leave the site public.
+// There is deliberately no second secret variable. The unlock
+// cookie is signed with material derived from the key itself using
+// PBKDF2 (50,000 iterations), which makes offline guessing from a
+// leaked cookie impractical, and changing SITE_ACCESS_KEY
+// invalidates every existing unlock cookie immediately.
+//
+// Fail closed: if the key is missing or malformed, nobody gets in —
+// including the owner — until the host settings are fixed. A typo
+// can therefore never silently leave the site public.
 //
 // This module uses Web Crypto only, so it runs in Next.js middleware
-// (edge) on both Cloudflare Pages and Netlify.
+// (edge) on Netlify and Cloudflare Pages.
 
 export const ACCESS_COOKIE = "fpo_access";
 
 const KEY_PATTERN = /^[A-Z0-9]{8}$/;
 const DEFAULT_SESSION_DAYS = 14;
 const MAX_SESSION_DAYS = 90;
+const PBKDF2_ITERATIONS = 50000;
+const PBKDF2_SALT = "freepornocean-access-cookie-v2";
 
 /** Lowercase, hyphens and spaces are ignored; only A-Z/0-9 remain. */
 export function normalizeKey(raw: string | null | undefined): string {
@@ -44,15 +52,12 @@ export function isValidKeyFormat(normalized: string): boolean {
 
 interface AccessConfig {
   key: string;
-  secret: string;
   sessionDays: number;
 }
 
 export function getAccessConfig(): AccessConfig | null {
   const key = normalizeKey(process.env.SITE_ACCESS_KEY);
-  const secret = (process.env.SITE_ACCESS_SECRET || "").trim();
   if (!isValidKeyFormat(key)) return null;
-  if (secret.length < 32) return null;
 
   const parsed = Number(process.env.SITE_ACCESS_SESSION_DAYS);
   const sessionDays =
@@ -60,7 +65,7 @@ export function getAccessConfig(): AccessConfig | null {
       ? Math.min(Math.floor(parsed), MAX_SESSION_DAYS)
       : DEFAULT_SESSION_DAYS;
 
-  return { key, secret, sessionDays };
+  return { key, sessionDays };
 }
 
 export function isAccessConfigured(): boolean {
@@ -85,11 +90,47 @@ function base64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-async function hmac(secret: string, message: string): Promise<string> {
+// Derived once per warm server instance, then reused for every
+// request that instance handles.
+let cachedSigning: { key: string; material: string } | null = null;
+
+/**
+ * Cookie-signing material derived from the access key with PBKDF2.
+ * A leaked cookie therefore cannot be used to test key guesses at
+ * full hash speed: every guess costs 50,000 PBKDF2 iterations.
+ */
+async function signingMaterial(config: AccessConfig): Promise<string> {
+  if (cachedSigning && cachedSigning.key === config.key) {
+    return cachedSigning.material;
+  }
+  const encoder = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(config.key),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt: encoder.encode(PBKDF2_SALT),
+      iterations: PBKDF2_ITERATIONS,
+      hash: "SHA-256",
+    },
+    baseKey,
+    256,
+  );
+  const material = base64Url(new Uint8Array(bits));
+  cachedSigning = { key: config.key, material };
+  return material;
+}
+
+async function hmac(material: string, message: string): Promise<string> {
   const encoder = new TextEncoder();
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
-    encoder.encode(secret),
+    encoder.encode(material),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -105,13 +146,14 @@ async function hmac(secret: string, message: string): Promise<string> {
 /**
  * Fingerprint of the current key, bound into every cookie. Changing
  * SITE_ACCESS_KEY therefore invalidates all existing unlock cookies
- * immediately, even if SITE_ACCESS_SECRET stays the same.
+ * immediately.
  */
 async function keyFingerprint(config: AccessConfig): Promise<string> {
-  return (await hmac(config.secret, `key:${config.key}`)).slice(0, 22);
+  const material = await signingMaterial(config);
+  return (await hmac(material, "key-fingerprint")).slice(0, 22);
 }
 
-/** Create the signed cookie value: v1.<expiry-unix-seconds>.<signature> */
+/** Create the signed cookie value: v2.<expiry-unix-seconds>.<fingerprint>.<signature> */
 export async function createAccessToken(): Promise<{
   value: string;
   maxAgeSeconds: number;
@@ -121,8 +163,8 @@ export async function createAccessToken(): Promise<{
 
   const maxAgeSeconds = config.sessionDays * 24 * 60 * 60;
   const expires = Math.floor(Date.now() / 1000) + maxAgeSeconds;
-  const payload = `v1.${expires}.${await keyFingerprint(config)}`;
-  const signature = await hmac(config.secret, payload);
+  const payload = `v2.${expires}.${await keyFingerprint(config)}`;
+  const signature = await hmac(await signingMaterial(config), payload);
   return { value: `${payload}.${signature}`, maxAgeSeconds };
 }
 
@@ -134,7 +176,7 @@ export async function verifyAccessToken(
   if (!config || !token) return false;
 
   const parts = token.split(".");
-  if (parts.length !== 4 || parts[0] !== "v1") return false;
+  if (parts.length !== 4 || parts[0] !== "v2") return false;
 
   const expires = Number(parts[1]);
   const now = Math.floor(Date.now() / 1000);
@@ -145,8 +187,8 @@ export async function verifyAccessToken(
   if (!timingSafeEqual(parts[2], await keyFingerprint(config))) return false;
 
   const expected = await hmac(
-    config.secret,
-    `v1.${parts[1]}.${parts[2]}`,
+    await signingMaterial(config),
+    `v2.${parts[1]}.${parts[2]}`,
   );
   return timingSafeEqual(parts[3], expected);
 }
