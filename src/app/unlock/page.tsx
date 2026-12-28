@@ -13,6 +13,7 @@ import {
 } from "@/lib/access";
 import { SITE_NAME } from "@/lib/types";
 
+export const runtime = "edge";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
