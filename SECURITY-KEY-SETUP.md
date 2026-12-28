@@ -24,8 +24,12 @@ There is **no second secret variable**. Only one value to set.
   digit (do not literally use X characters). Do not use a word, a
   year, your name, or a sequence. Hyphen and letter case do not
   matter when users type it.
-- `SITE_ACCESS_SESSION_DAYS` — optional. Days a device stays unlocked
-  after entering the key. Default `14`, maximum `90`.
+- `SITE_ACCESS_SESSION` — optional. How long a device stays unlocked
+  after entering the key. Use `30M` for 30 minutes, `20H` for
+  20 hours, `2D` for 2 days, or `14D` for 14 days. Default `14D`,
+  maximum `90D`. The old `SITE_ACCESS_SESSION_DAYS` variable still
+  works if `SITE_ACCESS_SESSION` is not set; when both exist,
+  `SITE_ACCESS_SESSION` wins.
 
 Do not send the key value in chat. Type it directly into Netlify.
 
@@ -37,8 +41,15 @@ Do not send the key value in chat. Type it directly into Netlify.
    needed anymore, and leaving it can fail the build secret scan.
 4. Make sure this variable exists for **Production**:
    - `SITE_ACCESS_KEY` = your 8-character key
-   - `SITE_ACCESS_SESSION_DAYS` = `14` (optional)
-5. Save. Environment variable changes need a new deploy.
+   - `SITE_ACCESS_SESSION` = `20H`, `2D`, `14D`, or another
+     supported value (optional)
+5. You may delete `SITE_ACCESS_SESSION_DAYS` after adding
+   `SITE_ACCESS_SESSION`.
+6. Save. Environment variable changes need a new deploy.
+   Shortening the session makes existing cookies with more time
+   left ask for the key again. Lengthening it does not extend
+   cookies that already exist; those devices get the longer time
+   after entering the key again.
 
 ## Step 3 — Deploy
 
@@ -61,7 +72,7 @@ Deploy site** in Netlify after changing variables.
 
 Share only the site link and the 8-character key. Subscribers paste
 the key once on the unlock page; their phone stays unlocked for the
-session days you set.
+session time you set.
 
 Anyone who knows the shared key can forward it. If it leaks:
 

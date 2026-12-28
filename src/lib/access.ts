@@ -9,7 +9,12 @@
 //   SITE_ACCESS_KEY           8 characters, letters + digits,
 //                             e.g. XXXX-XXXX (hyphen optional,
 //                             case ignored)
-//   SITE_ACCESS_SESSION_DAYS  optional, default 14, max 90
+//   SITE_ACCESS_SESSION       optional unlocked duration, e.g.
+//                             30M, 20H, 2D or 14D (default 14D,
+//                             maximum 90D)
+//   SITE_ACCESS_SESSION_DAYS  legacy optional days-only setting;
+//                             used only when SITE_ACCESS_SESSION
+//                             is absent or invalid
 //
 // There is deliberately no second secret variable. The unlock
 // cookie is signed with material derived from the key itself using
@@ -27,8 +32,13 @@
 export const ACCESS_COOKIE = "fpo_access";
 
 const KEY_PATTERN = /^[A-Z0-9]{8}$/;
-const DEFAULT_SESSION_DAYS = 14;
-const MAX_SESSION_DAYS = 90;
+const DEFAULT_SESSION_SECONDS = 14 * 24 * 60 * 60;
+const MAX_SESSION_SECONDS = 90 * 24 * 60 * 60;
+const SESSION_UNIT_SECONDS: Record<string, number> = {
+  M: 60,
+  H: 60 * 60,
+  D: 24 * 60 * 60,
+};
 const PBKDF2_ITERATIONS = 50000;
 const PBKDF2_SALT = "freepornocean-access-cookie-v2";
 
@@ -52,20 +62,49 @@ export function isValidKeyFormat(normalized: string): boolean {
 
 interface AccessConfig {
   key: string;
-  sessionDays: number;
+  sessionSeconds: number;
+}
+
+/**
+ * Parse SITE_ACCESS_SESSION values such as 30M, 20H, 2D or 14D.
+ * Spaces and letter case are ignored. A suffix is required so a
+ * plain number can never be mistaken for hours instead of days.
+ */
+export function parseAccessSessionSeconds(
+  raw: string | null | undefined,
+): number | null {
+  if (!raw) return null;
+
+  const match = raw.trim().match(/^(\d+)\s*([MHD])$/i);
+  if (!match) return null;
+
+  const amount = Number(match[1]);
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
+
+  const seconds = amount * SESSION_UNIT_SECONDS[match[2].toUpperCase()];
+  return Math.min(seconds, MAX_SESSION_SECONDS);
+}
+
+function legacySessionSeconds(): number | null {
+  const parsed = Number(process.env.SITE_ACCESS_SESSION_DAYS);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+
+  return Math.min(
+    Math.max(Math.floor(parsed * 24 * 60 * 60), 60),
+    MAX_SESSION_SECONDS,
+  );
 }
 
 export function getAccessConfig(): AccessConfig | null {
   const key = normalizeKey(process.env.SITE_ACCESS_KEY);
   if (!isValidKeyFormat(key)) return null;
 
-  const parsed = Number(process.env.SITE_ACCESS_SESSION_DAYS);
-  const sessionDays =
-    Number.isFinite(parsed) && parsed > 0
-      ? Math.min(Math.floor(parsed), MAX_SESSION_DAYS)
-      : DEFAULT_SESSION_DAYS;
+  const sessionSeconds =
+    parseAccessSessionSeconds(process.env.SITE_ACCESS_SESSION) ??
+    legacySessionSeconds() ??
+    DEFAULT_SESSION_SECONDS;
 
-  return { key, sessionDays };
+  return { key, sessionSeconds };
 }
 
 export function isAccessConfigured(): boolean {
@@ -161,7 +200,7 @@ export async function createAccessToken(): Promise<{
   const config = getAccessConfig();
   if (!config) return null;
 
-  const maxAgeSeconds = config.sessionDays * 24 * 60 * 60;
+  const maxAgeSeconds = config.sessionSeconds;
   const expires = Math.floor(Date.now() / 1000) + maxAgeSeconds;
   const payload = `v2.${expires}.${await keyFingerprint(config)}`;
   const signature = await hmac(await signingMaterial(config), payload);
@@ -181,8 +220,11 @@ export async function verifyAccessToken(
   const expires = Number(parts[1]);
   const now = Math.floor(Date.now() / 1000);
   if (!Number.isFinite(expires) || expires <= now) return false;
-  // Reject absurd lifetimes even with a valid signature shape.
-  if (expires > now + (MAX_SESSION_DAYS + 1) * 24 * 60 * 60) return false;
+  // Enforce the currently configured maximum remaining lifetime.
+  // Shortening SITE_ACCESS_SESSION therefore makes older cookies
+  // with more time left ask for the key again after redeploy.
+  // Lengthening it does not extend cookies that already exist.
+  if (expires > now + config.sessionSeconds + 60) return false;
 
   if (!timingSafeEqual(parts[2], await keyFingerprint(config))) return false;
 
