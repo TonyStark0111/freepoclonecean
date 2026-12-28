@@ -1,0 +1,175 @@
+// Server-side security-key gate (Option 1: one shared 8-character key).
+//
+// The real key and the cookie-signing secret live ONLY in the host's
+// secret environment variables (Cloudflare Pages / Netlify settings).
+// They are never in this repo, never in frontend code, and must never
+// use a NEXT_PUBLIC_ prefix (that would ship them to every browser).
+//
+//   SITE_ACCESS_KEY     8 characters, letters + digits, e.g. XXXX-XXXX
+//                       (the hyphen is optional; case is ignored)
+//   SITE_ACCESS_SECRET  long random secret, 32+ characters, used only
+//                       to sign the unlock cookie
+//   SITE_ACCESS_SESSION_DAYS  optional, default 14, max 90
+//
+// Fail closed: if either secret is missing or malformed, nobody gets
+// in — including the owner — until the host settings are fixed. A
+// typo can therefore never silently leave the site public.
+//
+// This module uses Web Crypto only, so it runs in Next.js middleware
+// (edge) on both Cloudflare Pages and Netlify.
+
+export const ACCESS_COOKIE = "fpo_access";
+
+const KEY_PATTERN = /^[A-Z0-9]{8}$/;
+const DEFAULT_SESSION_DAYS = 14;
+const MAX_SESSION_DAYS = 90;
+
+/** Lowercase, hyphens and spaces are ignored; only A-Z/0-9 remain. */
+export function normalizeKey(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+/**
+ * A usable configured key: exactly 8 letters/digits, mixed letters
+ * and digits, not one repeated character. This rejects weak choices
+ * like 12345678, ABCDEFGH or AAAAAAAA at configuration time.
+ */
+export function isValidKeyFormat(normalized: string): boolean {
+  if (!KEY_PATTERN.test(normalized)) return false;
+  if (!/[A-Z]/.test(normalized) || !/[0-9]/.test(normalized)) return false;
+  if (/^(.)\1{7}$/.test(normalized)) return false;
+  return true;
+}
+
+interface AccessConfig {
+  key: string;
+  secret: string;
+  sessionDays: number;
+}
+
+export function getAccessConfig(): AccessConfig | null {
+  const key = normalizeKey(process.env.SITE_ACCESS_KEY);
+  const secret = (process.env.SITE_ACCESS_SECRET || "").trim();
+  if (!isValidKeyFormat(key)) return null;
+  if (secret.length < 32) return null;
+
+  const parsed = Number(process.env.SITE_ACCESS_SESSION_DAYS);
+  const sessionDays =
+    Number.isFinite(parsed) && parsed > 0
+      ? Math.min(Math.floor(parsed), MAX_SESSION_DAYS)
+      : DEFAULT_SESSION_DAYS;
+
+  return { key, secret, sessionDays };
+}
+
+export function isAccessConfigured(): boolean {
+  return getAccessConfig() !== null;
+}
+
+/** Constant-time string comparison (lengths are not secret here). */
+export function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function hmac(secret: string, message: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    cryptoKey,
+    encoder.encode(message),
+  );
+  return base64Url(new Uint8Array(signature));
+}
+
+/**
+ * Fingerprint of the current key, bound into every cookie. Changing
+ * SITE_ACCESS_KEY therefore invalidates all existing unlock cookies
+ * immediately, even if SITE_ACCESS_SECRET stays the same.
+ */
+async function keyFingerprint(config: AccessConfig): Promise<string> {
+  return (await hmac(config.secret, `key:${config.key}`)).slice(0, 22);
+}
+
+/** Create the signed cookie value: v1.<expiry-unix-seconds>.<signature> */
+export async function createAccessToken(): Promise<{
+  value: string;
+  maxAgeSeconds: number;
+} | null> {
+  const config = getAccessConfig();
+  if (!config) return null;
+
+  const maxAgeSeconds = config.sessionDays * 24 * 60 * 60;
+  const expires = Math.floor(Date.now() / 1000) + maxAgeSeconds;
+  const payload = `v1.${expires}.${await keyFingerprint(config)}`;
+  const signature = await hmac(config.secret, payload);
+  return { value: `${payload}.${signature}`, maxAgeSeconds };
+}
+
+/** Verify a cookie value: signature, current key, and expiry. */
+export async function verifyAccessToken(
+  token: string | null | undefined,
+): Promise<boolean> {
+  const config = getAccessConfig();
+  if (!config || !token) return false;
+
+  const parts = token.split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return false;
+
+  const expires = Number(parts[1]);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(expires) || expires <= now) return false;
+  // Reject absurd lifetimes even with a valid signature shape.
+  if (expires > now + (MAX_SESSION_DAYS + 1) * 24 * 60 * 60) return false;
+
+  if (!timingSafeEqual(parts[2], await keyFingerprint(config))) return false;
+
+  const expected = await hmac(
+    config.secret,
+    `v1.${parts[1]}.${parts[2]}`,
+  );
+  return timingSafeEqual(parts[3], expected);
+}
+
+/** Check a user-typed key against the configured key. */
+export function isCorrectKey(rawInput: string | null | undefined): boolean {
+  const config = getAccessConfig();
+  if (!config) return false;
+  const candidate = normalizeKey(rawInput);
+  if (!KEY_PATTERN.test(candidate)) return false;
+  return timingSafeEqual(candidate, config.key);
+}
+
+/** Only same-site paths may be used as the post-unlock destination. */
+export function safeNextPath(raw: string | null | undefined): string {
+  if (!raw) return "/";
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return "/";
+  }
+  if (!decoded.startsWith("/") || decoded.startsWith("//")) return "/";
+  if (decoded.startsWith("/unlock") || decoded.startsWith("/api/")) return "/";
+  return decoded;
+}
