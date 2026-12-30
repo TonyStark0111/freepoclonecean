@@ -1,4 +1,4 @@
-# FreePornOceans — multi-source video aggregators
+# FreePornOceans — multi-source video aggregator
 
 A Next.js aggregator in the style of FreePorn.GG / FreshPorno. It hosts
 **nothing**: catalogues and metadata are scraped live from the source
