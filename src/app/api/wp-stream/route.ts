@@ -32,15 +32,27 @@
 // with a 206 whose Content-Range starts at the requested byte —
 // slicing the upstream body when the file host ignores the range,
 // returns from byte 0, or answers 416 and has to be re-fetched.
+//
+// Reliability fix (same day, "sometimes works, sometimes not"):
+// the get_file token is locked to the network that fetched the
+// page, and the host's outgoing IP rotates between subrequests, so
+// any single page+file cycle is a coin flip — that is the
+// intermittency, not the player. Fresh cycles now race in small
+// parallel batches (first success wins, losers are aborted) for up
+// to 12 cycles, one candidate per cycle rotating through the
+// quality/link options, with a short backoff between batches and an
+// early stop when upstream rate-limits (429) instead of hammering
+// it. A known-good cached session is still tried first, alone.
 
 export const runtime = "edge";
 export const dynamic = "force-dynamic";
 
 const UA =
   "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
-const MAX_ATTEMPTS = 8;
-const PAGE_TIMEOUT_MS = 10_000;
-const FILE_HEADER_TIMEOUT_MS = 15_000;
+const FRESH_ATTEMPTS = 12;
+const BATCH_SIZE = 3;
+const PAGE_TIMEOUT_MS = 8_000;
+const FILE_HEADER_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 5;
 
 interface Candidate {
@@ -64,8 +76,8 @@ interface GoodCandidate {
 
 const goodCache = new Map<string, { at: number; session: Session }>();
 const lastGood = new Map<string, { at: number; good: GoodCandidate }>();
-const CACHE_MS = 5 * 60_000;
-const GOOD_MS = 30 * 60_000;
+const CACHE_MS = 15 * 60_000;
+const GOOD_MS = 60 * 60_000;
 
 function decodeUrl(u: string): string {
   return u
@@ -149,11 +161,35 @@ async function cancelBody(res: Response): Promise<void> {
   }
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// AbortController that fires on timeout or when the batch race
+// aborts this cycle because another cycle already succeeded.
+function linkedController(timeoutMs: number, external?: AbortSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
 async function fetchSession(
   id: string,
   slug: string,
   kind: "video" | "embed",
-): Promise<Session | null> {
+  signal?: AbortSignal,
+): Promise<{ session: Session | null; status: number }> {
   let url =
     kind === "embed"
       ? `https://watchporn.to/embed/${id}`
@@ -161,8 +197,7 @@ async function fetchSession(
   let cookie = "";
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PAGE_TIMEOUT_MS);
+    const linked = linkedController(PAGE_TIMEOUT_MS, signal);
     try {
       const headers: Record<string, string> = {
         "User-Agent": UA,
@@ -177,7 +212,7 @@ async function fetchSession(
       const res = await fetch(url, {
         headers,
         redirect: "manual",
-        signal: controller.signal,
+        signal: linked.signal,
       });
       cookie = mergeCookies(cookie, res);
       const location = res.headers.get("location");
@@ -192,17 +227,20 @@ async function fetchSession(
       }
       if (!res.ok) {
         await cancelBody(res);
-        return null;
+        return { session: null, status: res.status };
       }
       const html = await res.text();
       const candidates = parseCandidates(html, id, url);
-      if (!candidates.length) return null;
-      return { candidates, cookie, pageUrl: url };
+      if (!candidates.length) return { session: null, status: res.status };
+      return {
+        session: { candidates, cookie, pageUrl: url },
+        status: res.status,
+      };
     } finally {
-      clearTimeout(timer);
+      linked.cleanup();
     }
   }
-  return null;
+  return { session: null, status: 0 };
 }
 
 function candidatesToTry(
@@ -254,6 +292,7 @@ async function streamFile(
   session: Session,
   candidate: Candidate,
   rangeOverride?: string,
+  signal?: AbortSignal,
 ): Promise<Response> {
   let url = candidate.url;
   let cookie = session.cookie;
@@ -271,22 +310,19 @@ async function streamFile(
     };
     if (cookie) headers.Cookie = cookie;
 
-    const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(),
-      FILE_HEADER_TIMEOUT_MS,
-    );
+    const linked = linkedController(FILE_HEADER_TIMEOUT_MS, signal);
     let res: Response;
     try {
       res = await fetch(url, {
         headers,
         redirect: "manual",
-        signal: controller.signal,
+        signal: linked.signal,
       });
     } finally {
       // Headers are in (or the request failed): never let the timer
-      // abort a video body that is already streaming to the user.
-      clearTimeout(timer);
+      // or a lost batch race abort a video body that is already
+      // streaming to the user.
+      linked.cleanup();
     }
     cookie = mergeCookies(cookie, res);
     const location = res.headers.get("location");
@@ -474,6 +510,218 @@ function normalizeUpstream(
   };
 }
 
+interface CycleSuccess {
+  upstream: Response;
+  normalized: Normalized;
+  session: Session;
+  candidate: Candidate;
+  attempt: number;
+}
+
+interface CycleFailure {
+  status: number;
+  error: string;
+}
+
+type CycleResult =
+  | { success: CycleSuccess; failure?: undefined }
+  | { success?: undefined; failure: CycleFailure };
+
+async function tryCandidate(
+  req: Request,
+  session: Session,
+  candidate: Candidate,
+  attempt: number,
+  requestedRange: RequestedRange,
+  signal?: AbortSignal,
+): Promise<CycleResult> {
+  let upstream: Response;
+  try {
+    upstream = await streamFile(req, session, candidate, undefined, signal);
+    // Some file hosts reject a seek range with 416 even though
+    // the byte exists. Re-fetch from byte 0 and slice to the
+    // requested offset — never answer a seek with a range
+    // starting at 0, which the player rejects.
+    if (upstream.status === 416 && requestedRange.kind === "from") {
+      await cancelBody(upstream);
+      upstream = await streamFile(req, session, candidate, "bytes=0-", signal);
+    }
+  } catch (e) {
+    return {
+      failure: {
+        status: 0,
+        error: e instanceof Error ? e.message : String(e),
+      },
+    };
+  }
+  const normalized = isPlayableVideo(upstream)
+    ? normalizeUpstream(upstream, requestedRange)
+    : null;
+  if (!normalized) {
+    const status = upstream.status;
+    await cancelBody(upstream);
+    return { failure: { status, error: "" } };
+  }
+  return { success: { upstream, normalized, session, candidate, attempt } };
+}
+
+async function tryFreshCycle(
+  req: Request,
+  id: string,
+  slug: string,
+  q: number,
+  good: GoodCandidate | undefined,
+  attempt: number,
+  requestedRange: RequestedRange,
+  signal: AbortSignal,
+): Promise<CycleResult> {
+  let fetched: { session: Session | null; status: number };
+  try {
+    // Alternate the session source. The video page is the normal
+    // route; the embed page is the fallback if its file links or
+    // cookies stop pairing with the file host.
+    fetched = await fetchSession(
+      id,
+      slug,
+      attempt % 2 === 1 ? "video" : "embed",
+      signal,
+    );
+  } catch (e) {
+    return {
+      failure: {
+        status: 0,
+        error: e instanceof Error ? e.message : String(e),
+      },
+    };
+  }
+  if (!fetched.session) {
+    return { failure: { status: fetched.status, error: "" } };
+  }
+  const ordered = candidatesToTry(fetched.session.candidates, q, good);
+  if (!ordered.length) return { failure: { status: 0, error: "" } };
+  // One candidate per fresh cycle: if the token pairing failed,
+  // the other links from this same session would fail the same
+  // way, so spend the next cycle on a fresh pairing instead.
+  // Rotate through the options across cycles — unless a file is
+  // already playing, in which case every cycle must offer that
+  // same file first for seek consistency.
+  // Rotate every two cycles (one video-page + one embed-page roll
+  // per candidate) so candidate choice never locks to page kind.
+  const candidate =
+    good && good.requestedQ === q
+      ? ordered[0]
+      : ordered[Math.floor((attempt - 1) / 2) % ordered.length];
+  return tryCandidate(
+    req,
+    fetched.session,
+    candidate,
+    attempt,
+    requestedRange,
+    signal,
+  );
+}
+
+// Race one batch of fresh cycles: first success wins, the rest are
+// aborted. Resolves with all failures only when every cycle failed.
+function raceBatch(
+  cycles: Array<(signal: AbortSignal) => Promise<CycleResult>>,
+): Promise<{ success?: CycleSuccess; failures: CycleFailure[] }> {
+  const controllers = cycles.map(() => new AbortController());
+  return new Promise((resolve) => {
+    let remaining = cycles.length;
+    let done = false;
+    const failures: CycleFailure[] = [];
+    cycles.forEach((run, i) => {
+      run(controllers[i].signal)
+        .then((result) => {
+          if (result.success) {
+            if (!done) {
+              done = true;
+              controllers.forEach((c, j) => {
+                if (j !== i) c.abort();
+              });
+              resolve({ success: result.success, failures });
+            } else {
+              result.success.normalized.body?.cancel().catch(() => {});
+            }
+            return;
+          }
+          failures.push(result.failure);
+          remaining -= 1;
+          if (remaining === 0 && !done) {
+            done = true;
+            resolve({ failures });
+          }
+        })
+        .catch((e) => {
+          failures.push({
+            status: 0,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          remaining -= 1;
+          if (remaining === 0 && !done) {
+            done = true;
+            resolve({ failures });
+          }
+        });
+    });
+  });
+}
+
+async function successResponse(
+  req: Request,
+  id: string,
+  q: number,
+  success: CycleSuccess,
+): Promise<Response> {
+  const { upstream, normalized, session, candidate, attempt } = success;
+  goodCache.set(id, { at: Date.now(), session });
+  lastGood.set(id, {
+    at: Date.now(),
+    good: {
+      requestedQ: q,
+      height: candidate.height,
+      download: candidate.url.includes("download="),
+      url: candidate.url,
+      total: normalized.total,
+    },
+  });
+  const upstreamType = (upstream.headers.get("content-type") || "")
+    .toLowerCase()
+    .split(";")[0]
+    .trim();
+  const out = new Headers();
+  out.set(
+    "Content-Type",
+    upstreamType.startsWith("video/") ? upstreamType : "video/mp4",
+  );
+  if (normalized.contentRange) {
+    out.set("Content-Range", normalized.contentRange);
+  }
+  if (normalized.contentLength !== undefined) {
+    out.set("Content-Length", String(normalized.contentLength));
+  } else {
+    const v = upstream.headers.get("content-length");
+    if (v) out.set("Content-Length", v);
+  }
+  out.set("Accept-Ranges", "bytes");
+  out.set("Cache-Control", "no-store");
+  out.set("X-Stream-Attempts", String(attempt));
+  out.set("X-Stream-Quality", String(candidate.height));
+  if (req.method === "HEAD") {
+    try {
+      await normalized.body?.cancel();
+    } catch {
+      /* already closed */
+    }
+    return new Response(null, { status: normalized.status, headers: out });
+  }
+  return new Response(normalized.body, {
+    status: normalized.status,
+    headers: out,
+  });
+}
+
 async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const id = url.searchParams.get("id") || "";
@@ -492,109 +740,69 @@ async function handle(req: Request): Promise<Response> {
 
   let lastStatus = 0;
   let lastError = "";
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    let session: Session | null = null;
-    if (attempt === 1) {
-      const hit = goodCache.get(id);
-      if (hit && Date.now() - hit.at < CACHE_MS) session = hit.session;
+  const noteFailures = (failures: CycleFailure[]) => {
+    for (const f of failures) {
+      if (f.status) lastStatus = f.status;
+      if (f.error) lastError = f.error;
     }
-    if (!session) {
-      try {
-        // Alternate the session source. The video page is the normal
-        // route; the embed page is the fallback if its file links or
-        // cookies stop pairing with the file host.
-        session = await fetchSession(
-          id,
-          slug,
-          attempt % 2 === 1 ? "video" : "embed",
-        );
-      } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e);
-        continue;
-      }
-    }
-    if (!session) continue;
+  };
 
-    for (const candidate of candidatesToTry(session.candidates, q, good)) {
-      let upstream: Response;
-      try {
-        upstream = await streamFile(req, session, candidate);
-        // Some file hosts reject a seek range with 416 even though
-        // the byte exists. Re-fetch from byte 0 and slice to the
-        // requested offset below — never answer a seek with a range
-        // starting at 0, which the player rejects.
-        if (upstream.status === 416 && requestedRange.kind === "from") {
-          await cancelBody(upstream);
-          upstream = await streamFile(req, session, candidate, "bytes=0-");
-        }
-      } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e);
-        continue;
-      }
-      lastStatus = upstream.status;
-      const normalized = isPlayableVideo(upstream)
-        ? normalizeUpstream(upstream, requestedRange)
-        : null;
-      if (normalized) {
-        goodCache.set(id, { at: Date.now(), session });
-        lastGood.set(id, {
-          at: Date.now(),
-          good: {
-            requestedQ: q,
-            height: candidate.height,
-            download: candidate.url.includes("download="),
-            url: candidate.url,
-            total: normalized.total,
-          },
-        });
-        const upstreamType = (upstream.headers.get("content-type") || "")
-          .toLowerCase()
-          .split(";")[0]
-          .trim();
-        const out = new Headers();
-        out.set(
-          "Content-Type",
-          upstreamType.startsWith("video/") ? upstreamType : "video/mp4",
-        );
-        if (normalized.contentRange) {
-          out.set("Content-Range", normalized.contentRange);
-        }
-        if (normalized.contentLength !== undefined) {
-          out.set("Content-Length", String(normalized.contentLength));
-        } else {
-          const v = upstream.headers.get("content-length");
-          if (v) out.set("Content-Length", v);
-        }
-        out.set("Accept-Ranges", "bytes");
-        out.set("Cache-Control", "no-store");
-        out.set("X-Stream-Attempts", String(attempt));
-        out.set("X-Stream-Quality", String(candidate.height));
-        if (req.method === "HEAD") {
-          try {
-            await normalized.body?.cancel();
-          } catch {
-            /* already closed */
-          }
-          return new Response(null, { status: normalized.status, headers: out });
-        }
-        return new Response(normalized.body, {
-          status: normalized.status,
-          headers: out,
-        });
-      }
-      await cancelBody(upstream);
+  // 1) Known-good session from this isolate: one fast try with the
+  //    exact file that played before. This is the normal seek path.
+  const hit = goodCache.get(id);
+  if (hit && Date.now() - hit.at < CACHE_MS) {
+    const ordered = candidatesToTry(hit.session.candidates, q, good);
+    if (ordered.length) {
+      const result = await tryCandidate(
+        req,
+        hit.session,
+        ordered[0],
+        0,
+        requestedRange,
+      );
+      if (result.success) return successResponse(req, id, q, result.success);
+      noteFailures([result.failure]);
     }
-    // Signature rejected (egress mismatch): drop any cached session
-    // and re-roll with a fresh page/embed fetch.
     goodCache.delete(id);
   }
+
+  // 2) Fresh page+file cycles in parallel batches. Each cycle is a
+  //    new pairing roll; racing a few at a time reaches a working
+  //    pairing much sooner than one-by-one retries.
+  for (
+    let firstAttempt = 1;
+    firstAttempt <= FRESH_ATTEMPTS;
+    firstAttempt += BATCH_SIZE
+  ) {
+    const attempts = Array.from(
+      { length: Math.min(BATCH_SIZE, FRESH_ATTEMPTS - firstAttempt + 1) },
+      (_, i) => firstAttempt + i,
+    );
+    const { success, failures } = await raceBatch(
+      attempts.map(
+        (attempt) => (signal: AbortSignal) =>
+          tryFreshCycle(req, id, slug, q, good, attempt, requestedRange, signal),
+      ),
+    );
+    if (success) return successResponse(req, id, q, success);
+    noteFailures(failures);
+
+    // Upstream is rate-limiting: more cycles right now only make
+    // it worse. Stop and let the player retry after a pause.
+    const rateLimited = failures.filter((f) => f.status === 429).length;
+    if (rateLimited >= 2) break;
+    if (firstAttempt + BATCH_SIZE <= FRESH_ATTEMPTS) {
+      await sleep(rateLimited ? 1200 : 250 + Math.random() * 200);
+    }
+  }
+
   return new Response(
     `Upstream ${lastStatus || "unreachable"}${lastError ? `: ${lastError}` : ""}`,
     {
       status: 502,
       headers: {
         "Cache-Control": "no-store",
-        "X-Stream-Attempts": String(MAX_ATTEMPTS),
+        "X-Stream-Attempts": String(FRESH_ATTEMPTS),
       },
     },
   );
