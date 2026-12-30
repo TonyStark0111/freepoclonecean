@@ -1,7 +1,8 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import type { StreamOption } from "@/lib/types";
 
 /**
@@ -14,7 +15,10 @@ import type { StreamOption } from "@/lib/types";
  * fullscreen via the player's own fullscreen button); the outside
  * quality pills were removed 2026-12-11 at the user's order.
  * embedHref is the Player 2 embed
- * fallback where one exists (Source 01); Source 02 has no embed.
+ * fallback where one exists (Source 01 and Source 05); Source 02
+ * has no embed. autoEmbedFallback (Source 05 only) opens Player 2
+ * automatically when Player 1 cannot load at all, after its
+ * automatic reload also fails.
  */
 export default function OwnPlayer({
   streams,
@@ -22,13 +26,16 @@ export default function OwnPlayer({
   title,
   embedHref,
   embedLabel,
+  autoEmbedFallback,
 }: {
   streams: StreamOption[];
   poster?: string;
   title: string;
   embedHref?: string;
   embedLabel?: string;
+  autoEmbedFallback?: boolean;
 }) {
+  const router = useRouter();
   const defaultIdx = (() => {
     // 480p first: the stream proxies through our server, so the
     // smaller file starts much faster on mobile data. 720p/1080p
@@ -38,6 +45,7 @@ export default function OwnPlayer({
   })();
   const [sel, setSel] = useState(defaultIdx);
   const [failed, setFailed] = useState(false);
+  const [openingFallback, setOpeningFallback] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -45,6 +53,17 @@ export default function OwnPlayer({
   const resumeRef = useRef<{ at: number; play: boolean } | null>(null);
   const lastTimeRef = useRef(0);
   const lastSeekRetryAtRef = useRef(0);
+  const initialRetryRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    },
+    [],
+  );
   const baseSrc = streams[sel].url;
   const src = retryNonce
     ? `${baseSrc}${baseSrc.includes("?") ? "&" : "?"}retry=${retryNonce}`
@@ -58,17 +77,21 @@ export default function OwnPlayer({
       resumeRef.current = { at: video.currentTime, play: !video.paused && !video.ended };
     }
     lastSeekRetryAtRef.current = 0;
+    initialRetryRef.current = 0;
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     setRetryNonce(0);
     setFailed(false);
+    setOpeningFallback(false);
     setSel(i);
   }
 
   function onVideoError() {
     // A seek can fail on one range request even though the video was
     // playing fine. Reload the stream once and resume at the seek
-    // target instead of leaving the error warning on screen. Initial
-    // load failures keep the warning (the stream route already
-    // retried upstream several times before answering).
+    // target instead of leaving the error warning on screen.
     const video = videoRef.current;
     const wasPlaying =
       lastTimeRef.current > 1 || (video !== null && video.readyState >= 2);
@@ -79,7 +102,31 @@ export default function OwnPlayer({
       setRetryNonce((n) => n + 1);
       return;
     }
+    // Initial load can also fail intermittently when the stream
+    // route's upstream pairing misses every cycle. Reloading the
+    // page often works, so do that reload automatically once,
+    // after a short pause, before showing the warning.
+    if (!wasPlaying && initialRetryRef.current < 1) {
+      initialRetryRef.current += 1;
+      setFailed(false);
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        setRetryNonce((n) => n + 1);
+      }, 2000);
+      return;
+    }
     setFailed(true);
+    // Source 05 fallback: Player 1 could not load even after the
+    // automatic reload, so open the Player 2 embed instead of
+    // leaving a dead player. Seek failures do not auto-switch,
+    // because the embed would restart from the beginning.
+    if (autoEmbedFallback && embedHref && !wasPlaying) {
+      setOpeningFallback(true);
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        router.replace(embedHref);
+      }, 1200);
+    }
   }
 
   function onLoadedMetadata() {
@@ -194,11 +241,17 @@ export default function OwnPlayer({
       </div>
       {failed ? (
         <p className="empty">
-          This player could not load the video.{" "}
-          {embedHref ? (
-            <Link href={embedHref}>Try {embedLabel || "Player 2"}</Link>
+          {openingFallback ? (
+            <>Player 1 could not load the video. Opening {embedLabel || "Player 2"}…</>
           ) : (
-            "Try another quality or reload the page."
+            <>
+              This player could not load the video.{" "}
+              {embedHref ? (
+                <Link href={embedHref}>Try {embedLabel || "Player 2"}</Link>
+              ) : (
+                "Try another quality or reload the page."
+              )}
+            </>
           )}
         </p>
       ) : null}
