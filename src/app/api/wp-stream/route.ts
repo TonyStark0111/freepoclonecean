@@ -22,6 +22,16 @@
 //   quality from the same session before giving up;
 // - keep cookies set on redirect hops, and time out stuck upstream
 //   requests instead of hanging until the browser gives up.
+//
+// Seek fix (same day, after playback started but tapping the
+// timeline brought the error back): a seek is a Range request for a
+// byte offset in the exact file the browser started with. So this
+// route now (a) remembers which file actually played and tries that
+// same quality/link type first on later range requests, instead of
+// silently switching files mid-video, and (b) always answers a seek
+// with a 206 whose Content-Range starts at the requested byte —
+// slicing the upstream body when the file host ignores the range,
+// returns from byte 0, or answers 416 and has to be re-fetched.
 
 export const runtime = "edge";
 export const dynamic = "force-dynamic";
@@ -44,8 +54,18 @@ interface Session {
   pageUrl: string;
 }
 
+interface GoodCandidate {
+  requestedQ: number;
+  height: number;
+  download: boolean;
+  url: string;
+  total?: number;
+}
+
 const goodCache = new Map<string, { at: number; session: Session }>();
+const lastGood = new Map<string, { at: number; good: GoodCandidate }>();
 const CACHE_MS = 5 * 60_000;
+const GOOD_MS = 30 * 60_000;
 
 function decodeUrl(u: string): string {
   return u
@@ -185,7 +205,11 @@ async function fetchSession(
   return null;
 }
 
-function candidatesToTry(candidates: Candidate[], q: number): Candidate[] {
+function candidatesToTry(
+  candidates: Candidate[],
+  q: number,
+  good?: GoodCandidate,
+): Candidate[] {
   if (!candidates.length) return [];
   const heights = Array.from(new Set(candidates.map((c) => c.height))).sort(
     (a, b) => a - b,
@@ -194,6 +218,27 @@ function candidatesToTry(candidates: Candidate[], q: number): Candidate[] {
     heights.find((h) => h === q) ||
     [...heights].reverse().find((h) => h < q) ||
     heights[0];
+
+  // Seek consistency: if this quality already started playing from a
+  // particular file (say the 1080p fallback, or a Download link),
+  // later range requests must keep using that same file. Switching
+  // files mid-video changes the total byte length the browser is
+  // seeking within, which is exactly what made timeline taps fail.
+  if (good && good.requestedQ === q) {
+    const score = (c: Candidate) =>
+      c.url === good.url
+        ? 0
+        : c.height === good.height &&
+            c.url.includes("download=") === good.download
+          ? 1
+          : c.height === good.height
+            ? 2
+            : c.height === preferredHeight
+              ? 3
+              : 4;
+    return [...candidates].sort((a, b) => score(a) - score(b)).slice(0, 3);
+  }
+
   const preferred = candidates
     .filter((c) => c.height === preferredHeight)
     .slice(0, 2);
@@ -278,6 +323,157 @@ function isPlayableVideo(res: Response): boolean {
   );
 }
 
+type RequestedRange =
+  | { kind: "from"; start: number; end: number | null }
+  | { kind: "suffix"; suffix: number };
+
+function parseRange(header: string | null): RequestedRange {
+  const m = header?.trim().match(/^bytes=(\d*)-(\d*)$/);
+  if (!m || (m[1] === "" && m[2] === "")) {
+    return { kind: "from", start: 0, end: null };
+  }
+  if (m[1] === "") return { kind: "suffix", suffix: Number(m[2]) };
+  return {
+    kind: "from",
+    start: Number(m[1]),
+    end: m[2] === "" ? null : Number(m[2]),
+  };
+}
+
+function sliceBody(
+  body: ReadableStream<Uint8Array>,
+  skip: number,
+  limit: number,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let remainingSkip = skip;
+  let remaining = limit;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (remaining > 0) {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        let chunk = value;
+        if (remainingSkip > 0) {
+          if (chunk.byteLength <= remainingSkip) {
+            remainingSkip -= chunk.byteLength;
+            continue;
+          }
+          chunk = chunk.subarray(remainingSkip);
+          remainingSkip = 0;
+        }
+        if (chunk.byteLength > remaining) {
+          chunk = chunk.subarray(0, remaining);
+        }
+        remaining -= chunk.byteLength;
+        controller.enqueue(chunk);
+        if (remaining === 0) {
+          try {
+            await reader.cancel();
+          } catch {
+            /* already closed */
+          }
+          controller.close();
+        }
+        return;
+      }
+      controller.close();
+    },
+    async cancel() {
+      try {
+        await reader.cancel();
+      } catch {
+        /* already closed */
+      }
+    },
+  });
+}
+
+interface Normalized {
+  status: number;
+  body: ReadableStream<Uint8Array> | null;
+  contentRange?: string;
+  contentLength?: number;
+  total?: number;
+}
+
+// Turn whatever the file host answered into the exact range the
+// browser asked for. Returns null when this candidate cannot serve
+// that range (gap before the requested byte, wrong file, unknown
+// length on a seek) so the caller tries the next candidate/session
+// instead of handing the player a mismatched 206 it will reject.
+function normalizeUpstream(
+  upstream: Response,
+  requested: RequestedRange,
+): Normalized | null {
+  let upstreamStart: number;
+  let upstreamEnd: number | null;
+  let total: number | undefined;
+  const contentLength = Number(upstream.headers.get("content-length") || "");
+
+  if (upstream.status === 206) {
+    const m = (upstream.headers.get("content-range") || "").match(
+      /^bytes (\d+)-(\d+)\/(\d+|\*)$/,
+    );
+    if (!m) return null;
+    upstreamStart = Number(m[1]);
+    upstreamEnd = Number(m[2]);
+    total = m[3] === "*" ? undefined : Number(m[3]);
+  } else if (upstream.status === 200) {
+    upstreamStart = 0;
+    upstreamEnd = contentLength > 0 ? contentLength - 1 : null;
+    total = contentLength > 0 ? contentLength : undefined;
+  } else {
+    return null;
+  }
+
+  let start: number;
+  let end: number | null;
+  if (requested.kind === "suffix") {
+    if (!total) return null;
+    start = Math.max(total - requested.suffix, 0);
+    end = total - 1;
+  } else {
+    start = requested.start;
+    end = requested.end;
+    if (end === null) end = total ? total - 1 : upstreamEnd;
+    if (total) end = Math.min(end ?? total - 1, total - 1);
+    if (upstreamEnd !== null) end = Math.min(end ?? upstreamEnd, upstreamEnd);
+  }
+
+  // Requested byte is past this file's end: wrong file for this
+  // seek (the browser seeks within the length it started with).
+  if (total && start >= total) return null;
+  if (upstreamStart > start) return null;
+  if (upstreamEnd !== null && upstreamEnd < start) return null;
+
+  if (end === null) {
+    // Unknown length: only a from-the-start response is safe.
+    if (start !== 0 || upstreamStart !== 0) return null;
+    return { status: 200, body: upstream.body, total };
+  }
+  if (end < start) return null;
+
+  const skip = start - upstreamStart;
+  const limit = end - start + 1;
+  const upstreamLength =
+    upstreamEnd !== null ? upstreamEnd - upstreamStart + 1 : contentLength;
+  const body =
+    upstream.body && (skip > 0 || (upstreamLength > 0 && limit < upstreamLength))
+      ? sliceBody(upstream.body, skip, limit)
+      : upstream.body;
+  return {
+    status: 206,
+    body,
+    contentRange: `bytes ${start}-${end}/${total ?? "*"}`,
+    contentLength: limit,
+    total,
+  };
+}
+
 async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const id = url.searchParams.get("id") || "";
@@ -289,6 +485,10 @@ async function handle(req: Request): Promise<Response> {
       : 720;
   if (!/^\d+$/.test(id) || !/^[a-z0-9-]+$/.test(slug))
     return new Response("Bad id", { status: 400 });
+  const requestedRange = parseRange(req.headers.get("range"));
+  const goodHit = lastGood.get(id);
+  const good =
+    goodHit && Date.now() - goodHit.at < GOOD_MS ? goodHit.good : undefined;
 
   let lastStatus = 0;
   let lastError = "";
@@ -315,13 +515,15 @@ async function handle(req: Request): Promise<Response> {
     }
     if (!session) continue;
 
-    for (const candidate of candidatesToTry(session.candidates, q)) {
+    for (const candidate of candidatesToTry(session.candidates, q, good)) {
       let upstream: Response;
       try {
         upstream = await streamFile(req, session, candidate);
-        // A stale/invalid browser range should not kill playback:
-        // retry this file once from the start.
-        if (upstream.status === 416 && req.headers.get("range")) {
+        // Some file hosts reject a seek range with 416 even though
+        // the byte exists. Re-fetch from byte 0 and slice to the
+        // requested offset below — never answer a seek with a range
+        // starting at 0, which the player rejects.
+        if (upstream.status === 416 && requestedRange.kind === "from") {
           await cancelBody(upstream);
           upstream = await streamFile(req, session, candidate, "bytes=0-");
         }
@@ -330,8 +532,21 @@ async function handle(req: Request): Promise<Response> {
         continue;
       }
       lastStatus = upstream.status;
-      if (isPlayableVideo(upstream)) {
+      const normalized = isPlayableVideo(upstream)
+        ? normalizeUpstream(upstream, requestedRange)
+        : null;
+      if (normalized) {
         goodCache.set(id, { at: Date.now(), session });
+        lastGood.set(id, {
+          at: Date.now(),
+          good: {
+            requestedQ: q,
+            height: candidate.height,
+            download: candidate.url.includes("download="),
+            url: candidate.url,
+            total: normalized.total,
+          },
+        });
         const upstreamType = (upstream.headers.get("content-type") || "")
           .toLowerCase()
           .split(";")[0]
@@ -341,20 +556,29 @@ async function handle(req: Request): Promise<Response> {
           "Content-Type",
           upstreamType.startsWith("video/") ? upstreamType : "video/mp4",
         );
-        for (const h of ["content-length", "content-range", "accept-ranges"]) {
-          const v = upstream.headers.get(h);
-          if (v) out.set(h, v);
+        if (normalized.contentRange) {
+          out.set("Content-Range", normalized.contentRange);
         }
-        if (!out.has("accept-ranges")) out.set("Accept-Ranges", "bytes");
+        if (normalized.contentLength !== undefined) {
+          out.set("Content-Length", String(normalized.contentLength));
+        } else {
+          const v = upstream.headers.get("content-length");
+          if (v) out.set("Content-Length", v);
+        }
+        out.set("Accept-Ranges", "bytes");
         out.set("Cache-Control", "no-store");
         out.set("X-Stream-Attempts", String(attempt));
         out.set("X-Stream-Quality", String(candidate.height));
         if (req.method === "HEAD") {
-          await cancelBody(upstream);
-          return new Response(null, { status: upstream.status, headers: out });
+          try {
+            await normalized.body?.cancel();
+          } catch {
+            /* already closed */
+          }
+          return new Response(null, { status: normalized.status, headers: out });
         }
-        return new Response(upstream.body, {
-          status: upstream.status,
+        return new Response(normalized.body, {
+          status: normalized.status,
           headers: out,
         });
       }
