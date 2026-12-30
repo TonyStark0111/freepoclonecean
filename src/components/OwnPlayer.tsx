@@ -39,9 +39,16 @@ export default function OwnPlayer({
   const [sel, setSel] = useState(defaultIdx);
   const [failed, setFailed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const videoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const resumeRef = useRef<{ at: number; play: boolean } | null>(null);
+  const lastTimeRef = useRef(0);
+  const lastSeekRetryAtRef = useRef(0);
+  const baseSrc = streams[sel].url;
+  const src = retryNonce
+    ? `${baseSrc}${baseSrc.includes("?") ? "&" : "?"}retry=${retryNonce}`
+    : baseSrc;
 
   function switchQuality(i: number) {
     setMenuOpen(false);
@@ -50,8 +57,29 @@ export default function OwnPlayer({
     if (video && video.currentTime > 0) {
       resumeRef.current = { at: video.currentTime, play: !video.paused && !video.ended };
     }
+    lastSeekRetryAtRef.current = 0;
+    setRetryNonce(0);
     setFailed(false);
     setSel(i);
+  }
+
+  function onVideoError() {
+    // A seek can fail on one range request even though the video was
+    // playing fine. Reload the stream once and resume at the seek
+    // target instead of leaving the error warning on screen. Initial
+    // load failures keep the warning (the stream route already
+    // retried upstream several times before answering).
+    const video = videoRef.current;
+    const wasPlaying =
+      lastTimeRef.current > 1 || (video !== null && video.readyState >= 2);
+    if (wasPlaying && Date.now() - lastSeekRetryAtRef.current > 30_000) {
+      lastSeekRetryAtRef.current = Date.now();
+      resumeRef.current = { at: lastTimeRef.current, play: true };
+      setFailed(false);
+      setRetryNonce((n) => n + 1);
+      return;
+    }
+    setFailed(true);
   }
 
   function onLoadedMetadata() {
@@ -89,7 +117,7 @@ export default function OwnPlayer({
       <div className="player-block">
         <div className="player-stage" ref={stageRef}>
           <video
-            key={streams[sel].url}
+            key={src}
             ref={videoRef}
             className="player-video"
             controls
@@ -98,9 +126,19 @@ export default function OwnPlayer({
             preload="metadata"
             poster={poster}
             title={title}
-            src={streams[sel].url}
+            src={src}
             onLoadedMetadata={onLoadedMetadata}
-            onError={() => setFailed(true)}
+            onTimeUpdate={(e) => {
+              lastTimeRef.current = e.currentTarget.currentTime;
+            }}
+            onSeeking={(e) => {
+              lastTimeRef.current = e.currentTarget.currentTime;
+              setFailed(false);
+            }}
+            onSeeked={() => setFailed(false)}
+            onCanPlay={() => setFailed(false)}
+            onPlaying={() => setFailed(false)}
+            onError={onVideoError}
           />
           {menuOpen ? (
             <button
