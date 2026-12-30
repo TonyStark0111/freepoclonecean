@@ -44,16 +44,13 @@ export default async function WatchPage({
   // player with quality pills (2026-12-10). Source 01 keeps its
   // official embed as Player 2 (?player=2); Source 02's embed player
   // was removed completely at the user's order the same day, so the
-  // own player is its only player. Source 05 gained the same
-  // Player 2 embed fallback on 2026-12-30 at the user's order,
-  // because its own-player stream pairing is intermittent; Player 1
-  // stays the default and Player 2 carries the source's own ads.
+  // own player is its only player.
   const hasOwnPlayer =
     (v.source === "fresh" || v.source === "gg" || v.source === "watchporn") &&
     Boolean(v.streams?.length);
   const useOwnPlayer =
     hasOwnPlayer &&
-    (v.source === "gg" || searchParams.player !== "2");
+    (v.source === "gg" || v.source === "watchporn" || searchParams.player !== "2");
   const playerSrc = v.embedUrl;
   // Embeds load direct, sandboxed against popups. upload18 (XVIDAPI)
   // must NOT be sandboxed: its player detects the sandbox and refuses
@@ -67,22 +64,22 @@ export default async function WatchPage({
           the player, native below, sticky floating, optional
           popunder script, outstream gate before the real player.
           No ads inside the own player. Empty env tag = hidden. */}
-      <AdSlot html={AD_BANNER_HTML} className="ad-banner" label="Top Banner 路 728脳90 / responsive 路 above player" />
-      <AdSlot html={AD_NATIVE_ABOVE_HTML} className="ad-native" label="Native Strip 路 above player" />
+      <AdSlot html={AD_BANNER_HTML} className="ad-banner" label="Top Banner · 728×90 / responsive · above player" />
+      <AdSlot html={AD_NATIVE_ABOVE_HTML} className="ad-native" label="Native Strip · above player" />
       {hasOwnPlayer ? (
         <div className="pill-row player-switch">
           <Link
             href={`/watch/${v.source}/${params.slug}?player=1`}
             className={`pill${useOwnPlayer ? " active" : ""}`}
           >
-            Player 1 路 Own Player
+            Player 1 · Own Player
           </Link>
-          {v.source === "fresh" || v.source === "watchporn" ? (
+          {v.source === "fresh" ? (
             <Link
               href={`/watch/${v.source}/${params.slug}?player=2`}
               className={`pill${useOwnPlayer ? "" : " active"}`}
             >
-              Player 2 路 {def.name}
+              Player 2 · {def.name}
             </Link>
           ) : null}
         </div>
@@ -94,12 +91,11 @@ export default async function WatchPage({
           poster={v.thumb}
           title={v.title}
           embedHref={
-            v.source === "fresh" || v.source === "watchporn"
+            v.source === "fresh"
               ? `/watch/${v.source}/${params.slug}?player=2`
               : undefined
           }
-          embedLabel={`Player 2 路 ${def.name}`}
-          autoEmbedFallback={v.source === "watchporn"}
+          embedLabel={`Player 2 · ${def.name}`}
         />
       ) : v.source === "xhamster" && v.streams?.length ? (
         <HlsPlayer streams={v.streams} poster={v.thumb} title={v.title} />
@@ -119,8 +115,8 @@ export default async function WatchPage({
         </div>
       )}
       </OutstreamGate>
-      <AdSlot html={AD_NATIVE_BELOW_HTML} className="ad-native" label="Native Strip 路 below player" />
-      <AdSlot html={AD_STICKY_HTML} className="ad-sticky" label="Sticky Floating 路 bottom-right" closable />
+      <AdSlot html={AD_NATIVE_BELOW_HTML} className="ad-native" label="Native Strip · below player" />
+      <AdSlot html={AD_STICKY_HTML} className="ad-sticky" label="Sticky Floating · bottom-right" closable />
       <AdSlot html={AD_POPUNDER_HTML} className="ad-popunder" />
       <h1 className="video-title">{v.title}</h1>
       <div className="chips">
